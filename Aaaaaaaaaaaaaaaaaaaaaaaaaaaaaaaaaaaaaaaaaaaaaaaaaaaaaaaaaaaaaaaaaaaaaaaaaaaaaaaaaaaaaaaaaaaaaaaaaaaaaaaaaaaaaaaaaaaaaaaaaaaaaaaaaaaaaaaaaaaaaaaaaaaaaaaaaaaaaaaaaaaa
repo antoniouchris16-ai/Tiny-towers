@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Tiny Towers — single-file arena</title>
+<style>
+  html,body{height:100%;margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,Helvetica,Arial}
+  .wrap{display:flex;flex-direction:column;height:100%}
+  header{background:linear-gradient(90deg,#0f172a,#071036);color:#fff;padding:12px 16px;display:flex;align-items:center;justify-content:space-between}
+  header h1{font-size:18px;margin:0}
+  #game{flex:1;display:flex}
+  #board{flex:1;background:#e6f2ff;display:flex;align-items:center;justify-content:center;padding:10px}
+  canvas{background:linear-gradient(#aee1ff,#7ec8ff);border-radius:12px;box-shadow:0 6px 24px rgba(2,6,23,0.25)}
+  aside{width:320px;background:#fff;border-left:1px solid #eee;padding:16px;box-sizing:border-box}
+  .panel{margin-bottom:12px}
+  .cards{display:flex;gap:8px}
+  .card{flex:1;padding:10px;border-radius:8px;background:#f7fafc;border:1px solid #e2e8f0;text-align:center;cursor:pointer}
+  .card.locked{opacity:0.5;cursor:not-allowed}
+  .hud{display:flex;gap:8px;align-items:center}
+  .elixir{background:#fff;padding:6px 10px;border-radius:999px;border:1px solid #e6eef9}
+  small{color:#64748b}
+  footer{padding:8px 16px;text-align:center;font-size:13px;color:#475569}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Tiny Towers — local single-file demo</h1>
+    <div class="hud">
+      <div class="elixir">Elixir: <span id="elixir">0</span></div>
+      <div class="elixir">Time: <span id="time">0</span>s</div>
+    </div>
+  </header>
+  <div id="game">
+    <div id="board">
+      <canvas id="c" width="960" height="540"></canvas>
+    </div>
+    <aside>
+      <div class="panel">
+        <small>Deck (click to deploy on arena)</small>
+        <div class="cards" id="deck"></div>
+      </div>
+      <div class="panel">
+        <small>How to play</small>
+        <p>Drag a card onto the canvas to deploy a unit (or click then click canvas). Defeat the enemy's middle tower to win. This is a small, original demo inspired by lane-based tower duels.</p>
+      </div>
+      <div class="panel">
+        <button id="reset">Reset Game</button>
+      </div>
+    </aside>
+  </div>
+  <footer>Tip: This is a tiny, original project — no copyrighted assets. Save as <code>tiny-towers.html</code> and open in a modern browser.</footer>
+</div>
+
+<script>
+// Tiny Towers — single-file implementation
+// Notes: simple lane-based AI, elixir, towers, 3 card types
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+let last = 0, elapsed = 0;
+let game;
+
+const Utils = {
+  dist(a,b){return Math.hypot(a.x-b.x,a.y-b.y)},
+};
+
+function resetGame(){
+  game = {
+    time:0,
+    elixir:5,
+    elixirTimer:0,
+    elixirMax:10,
+    entities:[],
+    towers:[],
+    playerBaseX: W*0.15,
+    enemyBaseX: W*0.85,
+    selectedCard: null,
+    cpuElixir:5,
+    cpuTimer:0,
+    running:true,
+  };
+  // towers: left, middle, right for both sides
+  const makeTower = (x, team) => ({x, y: H/2, hp:1000, maxHp:1000, team, radius:36});
+  // three towers per side (for simplicity place vertically)
+  game.towers.push(makeTower(game.playerBaseX-140,'player'));
+  game.towers.push(makeTower(game.playerBaseX,'player'));
+  game.towers.push(makeTower(game.playerBaseX+140,'player'));
+  game.towers.push(makeTower(game.enemyBaseX-140,'enemy'));
+  game.towers.push(makeTower(game.enemyBaseX,'enemy'));
+  game.towers.push(makeTower(game.enemyBaseX+140,'enemy'));
+
+  // deck
+  game.deck = [
+    {id:'soldier', name:'Soldier', cost:3, hp:120, dmg:20, speed:60, range:18, radius:12, desc:'Melee'},
+    {id:'archer', name:'Archer', cost:4, hp:80, dmg:14, speed:80, range:130, radius:10, desc:'Ranged'},
+    {id:'giant', name:'Giant', cost:6, hp:420, dmg:30, speed:40, range:22, radius:18, desc:'Tank'}
+  ];
+
+  // CPU will have identical deck
+  game.cpuDeck = JSON.parse(JSON.stringify(game.deck));
+}
+
+resetGame();
+
+// UI: deck buttons
+const deckDiv = document.getElementById('deck');
+function refreshDeckUI(){
+  deckDiv.innerHTML = '';
+  game.deck.forEach((card,i)=>{
+    const d = document.createElement('div');
+    d.className = 'card' + (card.cost>game.elixir? ' locked':'');
+    d.innerHTML = `<strong>${card.name}</strong><div><small>Cost ${card.cost}</small></div>`;
+    d.onclick = ()=>{ if(card.cost<=game.elixir) { game.selectedCard = card } };
+    deckDiv.appendChild(d);
+  });
+}
+refreshDeckUI();
+
+canvas.addEventListener('click', (ev)=>{
+  const r = canvas.getBoundingClientRect();
+  const x = (ev.clientX-r.left)*(canvas.width/r.width);
+  const y = (ev.clientY-r.top)*(canvas.height/r.height);
+  if(game.selectedCard){
+    deployUnit(game.selectedCard, {x,y}, 'player');
+    game.elixir -= game.selectedCard.cost;
+    game.selectedCard = null;
+    refreshDeckUI();
+  }
+});
+
+function deployUnit(card, pos, team){
+  // restrict deployment: player near left third, enemy near right third
+  if(team==='player' && pos.x>W*0.4) pos.x = W*0.35;
+  if(team==='enemy' && pos.x<W*0.6) pos.x = W*0.65;
+  const dir = team==='player' ? 1 : -1;
+  const unit = {
+    id: card.id + '_' + Math.random().toString(36).slice(2,7),
+    x: pos.x, y: pos.y, vx: dir*card.speed/60, vy:0,
+    hp: card.hp, maxHp:card.hp,
+    dmg: card.dmg, range: card.range, radius:card.radius,
+    team, target: null, speed: card.speed/60, lastAttack:0
+  };
+  game.entities.push(unit);
+}
+
+// CPU AI: simple spawn when has elixir on a timer
+function cpuBehavior(dt){
+  game.cpuTimer += dt;
+  if(game.cpuTimer > 1.0){
+    // try to play a random affordable card
+    const affordable = game.cpuDeck.filter(c=>c.cost <= game.cpuElixir);
+    if(affordable.length){
+      const c = affordable[Math.floor(Math.random()*affordable.length)];
+      // spawn near enemy base left/mid/right randomly
+      const laneX = game.enemyBaseX + (Math.random()*2-1)*120;
+      const laneY = H/2 + (Math.random()*160-80);
+      deployUnit(c,{x:laneX,y:laneY}, 'enemy');
+      game.cpuElixir -= c.cost;
+    }
+    game.cpuTimer = 0;
+  }
+}
+
+function updateEntities(dt){
+  // simple movement and combat
+  for(const e of game.entities){
+    if(e.hp<=0) continue;
+    // find closest enemy entity or tower in range
+    const enemies = game.entities.filter(x=>x.team!==e.team && x.hp>0);
+    let nearest = null; let nd = 1e9;
+    for(const en of enemies){ const d=Utils.dist(e,en); if(d<nd){nd=d;nearest=en}};
+    // also check enemy towers
+    const towers = game.towers.filter(t=>t.team!==e.team && t.hp>0);
+    for(const t of towers){ const d=Math.hypot(e.x-t.x,e.y-t.y); if(d<nd){nd=d;nearest=t}};
+
+    if(nearest && nd <= e.range){
+      // in range: attack with cooldown
+      e.lastAttack += dt;
+      const atkSpeed = 0.75; // seconds per attack
+      if(e.lastAttack >= atkSpeed){
+        // apply damage
+        nearest.hp -= e.dmg;
+        e.lastAttack = 0;
+      }
+      // stop movement
+    } else {
+      // move forward
+      e.x += e.vx * dt * 60; // scale back
+    }
+  }
+  // remove dead entities
+  game.entities = game.entities.filter(e=>e.hp>0);
+  // remove destroyed towers
+  for(const t of game.towers){ if(t.hp<=0) t.dead=true }
+}
+
+function towerActions(dt){
+  // towers shoot closest enemy in range
+  for(const t of game.towers){
+    if(t.hp<=0) continue;
+    t.cooldown = (t.cooldown||0) - dt;
+    if(t.cooldown>0) continue;
+    // find enemy unit
+    const enemies = game.entities.filter(e=>e.team!==t.team);
+    let nearest=null; let nd=1e9;
+    for(const e of enemies){ const d=Utils.dist(e,t); if(d<nd){nd=d;nearest=e}};
+    if(nearest && nd < 220){ // tower range
+      nearest.hp -= 40;
+      t.cooldown = 0.9;
+    }
+  }
+}
+
+function checkWin(){
+  // win if opposing main tower (middle) destroyed
+  const playerMid = game.towers.find(t=>t.team==='player' && Math.abs(t.x-game.playerBaseX)<10);
+  const enemyMid = game.towers.find(t=>t.team==='enemy' && Math.abs(t.x-game.enemyBaseX)<10);
+  if(enemyMid.hp<=0) return 'Player';
+  if(playerMid.hp<=0) return 'Enemy';
+  return null;
+}
+
+function gameStep(dt){
+  if(!game.running) return;
+  game.time += dt;
+  // elixir regen
+  game.elixirTimer += dt;
+  if(game.elixirTimer >= 1.0){ game.elixir = Math.min(game.elixirMax, game.elixir+1); game.elixirTimer=0; }
+  // cpu elixir
+  game.cpuElixir = Math.min(game.elixirMax, game.cpuElixir + dt*1);
+  cpuBehavior(dt);
+
+  updateEntities(dt);
+  towerActions(dt);
+
+  const winner = checkWin();
+  if(winner){
+    game.running=false;
+    setTimeout(()=> alert(winner + ' wins! (Tiny Towers)'), 50);
+  }
+}
+
+function render(){
+  ctx.clearRect(0,0,W,H);
+  // draw river/center line
+  ctx.fillStyle = 'rgba(255,255,255,0.08)';
+  ctx.fillRect(W/2-6,0,12,H);
+
+  // draw towers
+  for(const t of game.towers){
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(t.x,t.y,t.radius,0,Math.PI*2);
+    ctx.fillStyle = t.team==='player'? 'rgba(6,78,59,0.9)':'rgba(120,10,10,0.9)';
+    ctx.fill();
+    ctx.lineWidth=4; ctx.strokeStyle='rgba(0,0,0,0.15)'; ctx.stroke();
+    // hp
+    ctx.fillStyle='rgba(255,255,255,0.9)';
+    ctx.font='12px monospace'; ctx.textAlign='center'; ctx.fillText(Math.max(0,Math.round(t.hp)), t.x, t.y+4);
+    ctx.restore();
+  }
+
+  // draw entities
+  for(const e of game.entities){
+    ctx.beginPath();
+    ctx.arc(e.x,e.y,e.radius,0,Math.PI*2);
+    ctx.fillStyle = e.team==='player' ? 'rgba(10,110,150,0.95)' : 'rgba(180,40,40,0.95)';
+    ctx.fill();
+    // hp bar
+    const w = e.radius*2; const hpfrac = Math.max(0,e.hp/e.maxHp);
+    ctx.fillStyle='rgba(0,0,0,0.6)'; ctx.fillRect(e.x-w/2,e.y-e.radius-10,w,4);
+    ctx.fillStyle='rgba(80,220,120,0.9)'; ctx.fillRect(e.x-w/2,e.y-e.radius-10,w*hpfrac,4);
+  }
+
+  // HUD text
+  document.getElementById('elixir').textContent = Math.floor(game.elixir);
+  document.getElementById('time').textContent = Math.floor(game.time);
+}
+
+function loop(ts){
+  if(!last) last = ts; const dt = (ts-last)/1000; last = ts;
+  gameStep(dt);
+  render();
+  refreshDeckUI();
+  if(game.running) requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+
+// reset button
+document.getElementById('reset').addEventListener('click', ()=>{ resetGame(); last=0; requestAnimationFrame(loop); });
+
+</script>
+</body>
+</html>
+
+
